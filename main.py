@@ -21,7 +21,7 @@ CLAUDE_MODELS = [
     m.strip()
     for m in os.environ.get(
         "CLAUDE_MODEL",
-        "claude-sonnet-4-5-20250929,claude-3-7-sonnet-20250219,claude-3-5-haiku-20241022",
+        "claude-haiku-5-5,claude-sonnet-5-5,claude-sonnet-4-6,claude-haiku-4-5",
     ).split(",")
     if m.strip()
 ]
@@ -81,9 +81,35 @@ def call_gemini(prompt_text: str) -> str:
     raise RuntimeError(f"Gemini failed: {last_err}")
 
 
+def discover_claude_models() -> list[str]:
+    try:
+        resp = requests.get(
+            "https://api.anthropic.com/v1/models",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+            },
+            timeout=10,
+        )
+        if resp.status_code == 200:
+            items = resp.json().get("data") or []
+            return [m["id"] for m in items if m.get("id")]
+    except Exception:
+        pass
+    return []
+
+
 def call_claude(prompt_text: str) -> str:
     last_err = None
-    for model in CLAUDE_MODELS:
+    candidates = list(CLAUDE_MODELS)
+    tried = set()
+    i = 0
+    while i < len(candidates):
+        model = candidates[i]
+        i += 1
+        if model in tried:
+            continue
+        tried.add(model)
         resp = requests.post(
             "https://api.anthropic.com/v1/messages",
             headers={
@@ -105,6 +131,8 @@ def call_claude(prompt_text: str) -> str:
             text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
             return text or "응답이 비어 있어요."
         last_err = f"{model} HTTP {resp.status_code}: {resp.text[:200]}"
+        if resp.status_code == 404 and i == len(candidates):
+            candidates.extend(discover_claude_models())
         if resp.status_code in (404, 429, 500, 529):
             continue
         break
