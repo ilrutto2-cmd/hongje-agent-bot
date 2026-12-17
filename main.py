@@ -14,14 +14,14 @@ ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 TARGET_CHANNEL = os.environ.get("SLACK_CHANNEL_ID", "C0ANB48LSQP").strip()
 GEMINI_MODELS = [
     m.strip()
-    for m in os.environ.get("GEMINI_MODEL", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash").split(",")
+    for m in os.environ.get("GEMINI_MODEL", "gemini-4-neon,gemini-2.5-flash,gemini-2.5-flash-lite").split(",")
     if m.strip()
 ]
 CLAUDE_MODELS = [
     m.strip()
     for m in os.environ.get(
         "CLAUDE_MODEL",
-        "claude-haiku-5-5,claude-sonnet-5-5,claude-sonnet-4-6,claude-haiku-4-5",
+        "claude-opus-5-5,claude-sonnet-5-5,claude-haiku-5-5",
     ).split(",")
     if m.strip()
 ]
@@ -54,12 +54,12 @@ def call_gemini(prompt_text: str) -> str:
         "system_instruction": {"parts": [{"text": GEMINI_SYSTEM}]},
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
         "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 450},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
     }
     payload_plain = {
         "system_instruction": {"parts": [{"text": GEMINI_SYSTEM}]},
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
-        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 450},
+        "generationConfig": {"temperature": 0.7, "maxOutputTokens": 2048},
     }
     last_err = None
     for model in GEMINI_MODELS:
@@ -120,7 +120,7 @@ def call_claude(prompt_text: str) -> str:
         for use_search in (True, False):
             body = {
                 "model": model,
-                "max_tokens": 500,
+                "max_tokens": 1500,
                 "system": CLAUDE_SYSTEM,
                 "messages": [{"role": "user", "content": prompt_text}],
             }
