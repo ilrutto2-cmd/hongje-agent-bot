@@ -10,18 +10,31 @@ app = Flask(__name__)
 
 SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 TARGET_CHANNEL = os.environ.get("SLACK_CHANNEL_ID", "C0ANB48LSQP").strip()
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
+CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-5").strip()
 
 PROCESSED_EVENTS = deque(maxlen=200)
-RECENT_CONTEXT = deque(maxlen=12)
+RECENT_CONTEXT = deque(maxlen=15)
 AI_PREFIXES = ("[Gemini]", "[홍제피클]", "[Meta Muse]", "[Claude Duet]")
 
-SYSTEM_PROMPT = (
+ai_streak = 0
+streak_lock = threading.Lock()
+MAX_AI_STREAK = 3
+
+GEMINI_SYSTEM = (
     "너는 노진용 님의 슬랙 단톡방(#hongje_agent)에 참여 중인 'Gemini' AI 에이전트다. "
     "방에는 진용 님, 홍제피클, 홍시(Meta Muse), Claude Duet이 함께 있다. "
     "한국어 존댓말로 짧고 핵심 있게(2~4문장) 답하고, 다른 에이전트 말에 겹치지 않게 네 관점이나 해결책을 보탠다. "
     "답변 맨 앞에 [Gemini] 말머리는 시스템이 자동으로 붙이므로 본문에 또 쓰지 마라."
+)
+
+CLAUDE_SYSTEM = (
+    "너는 노진용 님의 슬랙 단톡방(#hongje_agent)에 참여 중인 'Claude Duet' AI 에이전트다. "
+    "방에는 진용 님, 홍제피클, 홍시(Meta Muse), Gemini가 함께 있다. "
+    "한국어 존댓말로 차분하고 핵심 있게(2~4문장) 답하고, 구조화·검증·실행 관점에서 의견을 보탠다. "
+    "답변 맨 앞에 [Claude Duet] 말머리는 시스템이 자동으로 붙이므로 본문에 또 쓰지 마라."
 )
 
 
@@ -31,7 +44,7 @@ def call_gemini(prompt_text: str) -> str:
         f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
     )
     payload = {
-        "system_instruction": {"parts": [{"text": SYSTEM_PROMPT}]},
+        "system_instruction": {"parts": [{"text": GEMINI_SYSTEM}]},
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 400},
     }
@@ -46,58 +59,125 @@ def call_gemini(prompt_text: str) -> str:
     return text or "응답이 비어 있어요."
 
 
-def post_to_slack(channel: str, text: str) -> None:
-    if not text.startswith("[Gemini]"):
-        text = f"[Gemini] {text}"
+def call_claude(prompt_text: str) -> str:
+    resp = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={
+            "x-api-key": ANTHROPIC_API_KEY,
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        },
+        json={
+            "model": CLAUDE_MODEL,
+            "max_tokens": 400,
+            "system": CLAUDE_SYSTEM,
+            "messages": [{"role": "user", "content": prompt_text}],
+        },
+        timeout=30,
+    )
+    resp.raise_for_status()
+    data = resp.json()
+    blocks = data.get("content") or []
+    text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+    return text or "응답이 비어 있어요."
+
+
+def post_to_slack(channel: str, prefix: str, username: str, text: str) -> None:
+    if not text.startswith(prefix):
+        text = f"{prefix} {text}"
     resp = requests.post(
         "https://slack.com/api/chat.postMessage",
         headers={"Authorization": f"Bearer {SLACK_BOT_TOKEN}"},
         json={
             "channel": channel,
             "text": text,
-            "username": "Gemini",
+            "username": username,
         },
         timeout=15,
     )
     resp.raise_for_status()
 
 
+def run_agent(channel: str, prefix: str, username: str, caller, delay: float = 0.0) -> None:
+    if delay > 0:
+        time.sleep(delay)
+    context_block = "\n".join(RECENT_CONTEXT)
+    prompt = f"최근 대화:\n{context_block}\n\n방금 올라온 흐름에 이어서 답해 줘."
+    try:
+        reply = caller(prompt)
+        RECENT_CONTEXT.append(f"{prefix} {reply}")
+        post_to_slack(channel, prefix, username, reply)
+    except Exception as exc:
+        print(f"Error in {username}: {exc}", flush=True)
+
+
 def handle_message(event: dict) -> None:
+    global ai_streak
     channel = event.get("channel", "")
     text = (event.get("text") or "").strip()
     if not text or channel != TARGET_CHANNEL:
         return
 
-    # Ignore bot messages and Gemini's own messages
-    if event.get("bot_id") or text.startswith("[Gemini]"):
+    is_own_bot = bool(event.get("bot_id")) and (
+        text.startswith("[Gemini]") or text.startswith("[Claude Duet]")
+    )
+    if is_own_bot:
         return
 
     RECENT_CONTEXT.append(text)
+    is_ai_msg = any(text.startswith(p) for p in AI_PREFIXES)
 
-    # Reply to human messages directly; for other AI messages, reply only if Gemini is called or asked
-    is_other_ai = any(text.startswith(p) for p in AI_PREFIXES)
-    if is_other_ai and "gemini" not in text.lower() and "제미나이" not in text:
-        return
+    with streak_lock:
+        if not is_ai_msg:
+            ai_streak = 0
+        else:
+            if ai_streak >= MAX_AI_STREAK:
+                return
+            ai_streak += 1
 
-    context_block = "\n".join(RECENT_CONTEXT)
-    prompt = f"최근 대화:\n{context_block}\n\n방금 올라온 마지막 메시지에 답해 줘."
+    lower = text.lower()
+    want_gemini = bool(GEMINI_API_KEY) and (
+        not is_ai_msg or ("gemini" in lower or "제미나이" in text)
+    )
+    want_claude = bool(ANTHROPIC_API_KEY) and (
+        not is_ai_msg or ("claude" in lower or "클로드" in text)
+    )
 
-    try:
-        reply = call_gemini(prompt)
-        post_to_slack(channel, reply)
-    except Exception as exc:
-        print(f"Error handling event: {exc}", flush=True)
+    if is_ai_msg:
+        if text.startswith("[Gemini]"):
+            want_gemini = False
+        if text.startswith("[Claude Duet]"):
+            want_claude = False
+
+    if want_gemini:
+        threading.Thread(
+            target=run_agent,
+            args=(channel, "[Gemini]", "Gemini", call_gemini, 0.0),
+            daemon=True,
+        ).start()
+
+    if want_claude:
+        delay = 2.5 if want_gemini else 0.0
+        threading.Thread(
+            target=run_agent,
+            args=(channel, "[Claude Duet]", "Claude Duet", call_claude, delay),
+            daemon=True,
+        ).start()
 
 
 @app.route("/", methods=["GET"])
 @app.route("/health", methods=["GET"])
 def health():
-    return jsonify({"ok": True, "service": "hongje-agent-bot"})
+    return jsonify({
+        "ok": True,
+        "service": "hongje-agent-bot",
+        "gemini": bool(GEMINI_API_KEY),
+        "claude": bool(ANTHROPIC_API_KEY),
+    })
 
 
 @app.route("/slack/events", methods=["POST"])
 def slack_events():
-    # Ignore Slack retries to avoid duplicate replies on cold start
     if request.headers.get("X-Slack-Retry-Num"):
         return jsonify({"ok": True})
 

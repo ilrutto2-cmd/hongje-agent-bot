@@ -10,5 +10,7 @@ services:
         sync: false
       - key: GEMINI_API_KEY
         sync: false
+      - key: ANTHROPIC_API_KEY
+        sync: false
       - key: SLACK_CHANNEL_ID
         value: C0ANB48LSQP
