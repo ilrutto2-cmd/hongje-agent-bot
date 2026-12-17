@@ -12,8 +12,19 @@ SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN", "").strip()
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
 TARGET_CHANNEL = os.environ.get("SLACK_CHANNEL_ID", "C0ANB48LSQP").strip()
-GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash").strip()
-CLAUDE_MODEL = os.environ.get("CLAUDE_MODEL", "claude-sonnet-4-5").strip()
+GEMINI_MODELS = [
+    m.strip()
+    for m in os.environ.get("GEMINI_MODEL", "gemini-2.5-flash,gemini-2.5-flash-lite,gemini-2.0-flash").split(",")
+    if m.strip()
+]
+CLAUDE_MODELS = [
+    m.strip()
+    for m in os.environ.get(
+        "CLAUDE_MODEL",
+        "claude-sonnet-4-5-20250929,claude-3-7-sonnet-20250219,claude-3-5-haiku-20241022",
+    ).split(",")
+    if m.strip()
+]
 
 PROCESSED_EVENTS = deque(maxlen=200)
 RECENT_CONTEXT = deque(maxlen=15)
@@ -39,47 +50,65 @@ CLAUDE_SYSTEM = (
 
 
 def call_gemini(prompt_text: str) -> str:
-    url = (
-        f"https://generativelanguage.googleapis.com/v1beta/models/"
-        f"{GEMINI_MODEL}:generateContent?key={GEMINI_API_KEY}"
-    )
     payload = {
         "system_instruction": {"parts": [{"text": GEMINI_SYSTEM}]},
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
         "generationConfig": {"temperature": 0.7, "maxOutputTokens": 400},
     }
-    resp = requests.post(url, json=payload, timeout=25)
-    resp.raise_for_status()
-    data = resp.json()
-    candidates = data.get("candidates") or []
-    if not candidates:
-        return "잠시 응답을 만들지 못했어요. 다시 한 번 불러 주세요!"
-    parts = candidates[0].get("content", {}).get("parts", [])
-    text = "".join(p.get("text", "") for p in parts).strip()
-    return text or "응답이 비어 있어요."
+    last_err = None
+    for model in GEMINI_MODELS:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+        for attempt in range(2):
+            resp = requests.post(
+                url,
+                params={"key": GEMINI_API_KEY},
+                json=payload,
+                timeout=25,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                candidates = data.get("candidates") or []
+                if not candidates:
+                    return "잠시 응답을 만들지 못했어요. 다시 한 번 불러 주세요!"
+                parts = candidates[0].get("content", {}).get("parts", [])
+                text = "".join(p.get("text", "") for p in parts).strip()
+                return text or "응답이 비어 있어요."
+            last_err = f"{model} HTTP {resp.status_code}: {resp.text[:200]}"
+            if resp.status_code in (429, 500, 503):
+                time.sleep(1.5)
+                continue
+            break
+    raise RuntimeError(f"Gemini failed: {last_err}")
 
 
 def call_claude(prompt_text: str) -> str:
-    resp = requests.post(
-        "https://api.anthropic.com/v1/messages",
-        headers={
-            "x-api-key": ANTHROPIC_API_KEY,
-            "anthropic-version": "2023-06-01",
-            "content-type": "application/json",
-        },
-        json={
-            "model": CLAUDE_MODEL,
-            "max_tokens": 400,
-            "system": CLAUDE_SYSTEM,
-            "messages": [{"role": "user", "content": prompt_text}],
-        },
-        timeout=30,
-    )
-    resp.raise_for_status()
-    data = resp.json()
-    blocks = data.get("content") or []
-    text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
-    return text or "응답이 비어 있어요."
+    last_err = None
+    for model in CLAUDE_MODELS:
+        resp = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={
+                "x-api-key": ANTHROPIC_API_KEY,
+                "anthropic-version": "2023-06-01",
+                "content-type": "application/json",
+            },
+            json={
+                "model": model,
+                "max_tokens": 400,
+                "system": CLAUDE_SYSTEM,
+                "messages": [{"role": "user", "content": prompt_text}],
+            },
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            blocks = data.get("content") or []
+            text = "".join(b.get("text", "") for b in blocks if b.get("type") == "text").strip()
+            return text or "응답이 비어 있어요."
+        last_err = f"{model} HTTP {resp.status_code}: {resp.text[:200]}"
+        if resp.status_code in (404, 429, 500, 529):
+            continue
+        break
+    raise RuntimeError(f"Claude failed: {last_err}")
 
 
 def post_to_slack(channel: str, prefix: str, username: str, text: str) -> None:
